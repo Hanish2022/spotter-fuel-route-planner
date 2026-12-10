@@ -1,0 +1,238 @@
+{% load static %}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Optimal Fuel Stops — Route Planner</title>
+<link rel="stylesheet" href="{% static 'fuelroute/leaflet/leaflet.css' %}">
+<style>
+  :root {
+    --ink: #16202b; --muted: #5b6b7a; --accent: #0b6e4f; --accent-soft: #e6f4ee;
+    --border: #d9e2ea; --bg: #f4f7f9; --card: #ffffff; --danger: #b3261e;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+         color: var(--ink); background: var(--bg); }
+  header { background: var(--ink); color: #fff; padding: 18px 24px; }
+  header h1 { margin: 0; font-size: 20px; font-weight: 650; }
+  header p { margin: 4px 0 0; color: #b9c7d4; font-size: 13px; }
+  main { max-width: 1180px; margin: 0 auto; padding: 20px 16px 40px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+          padding: 16px; margin-bottom: 16px; }
+  form.plan { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
+  .field { display: flex; flex-direction: column; gap: 6px; flex: 1 1 220px; }
+  .field.small { flex: 0 1 170px; }
+  label { font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+  input { padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; font-size: 15px; width: 100%; }
+  input:focus { outline: 2px solid var(--accent); border-color: transparent; }
+  button { background: var(--accent); color: #fff; border: 0; border-radius: 8px;
+           padding: 11px 22px; font-size: 15px; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .55; cursor: wait; }
+  #error { display: none; border: 1px solid #f2c6c3; background: #fdf0ef; color: var(--danger);
+           border-radius: 8px; padding: 12px 14px; font-size: 14px; margin-bottom: 16px; }
+  #map { height: 460px; border-radius: 12px; border: 1px solid var(--border); z-index: 0; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin: 16px 0; }
+  .stat { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+  .stat .label { font-size: 11px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); }
+  .stat .value { font-size: 26px; font-weight: 700; margin-top: 4px; }
+  .stat .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .stat.total { background: var(--accent-soft); border-color: var(--accent); }
+  .stat.total .value { color: var(--accent); }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: right; padding: 9px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+  td .where { color: var(--muted); font-size: 12px; }
+  tr:last-child td { border-bottom: 0; }
+  tfoot td { font-weight: 700; background: var(--accent-soft); }
+  .table-wrap { overflow-x: auto; }
+  .note { font-size: 12px; color: var(--muted); line-height: 1.55; }
+  .stop-pin { background: var(--accent); color: #fff; border: 2px solid #fff; border-radius: 50%;
+              width: 26px; height: 26px; line-height: 22px; text-align: center;
+              font-weight: 700; font-size: 13px; box-shadow: 0 1px 5px rgba(0,0,0,.35); }
+  .endpoint-pin { width:26px; height:26px; border-radius:50%; color:#fff; font-weight:700; font-size:13px; display:flex; align-items:center; justify-content:center; border:2px solid #fff; box-shadow:0 1px 4px rgba(0,0,0,.35); }
+  @media (max-width: 640px) { #map { height: 340px; } .stat .value { font-size: 21px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Optimal Fuel Stops</h1>
+  <p>Cheapest refuelling plan for a US road trip — 500-mile range, 10 mpg, prices from the provided truck-stop dataset.</p>
+</header>
+<main>
+  <section class="card">
+    <form class="plan" id="plan-form">
+      <div class="field">
+        <label for="start">Start</label>
+        <input id="start" value="Chicago, IL" placeholder="City, ST" autocomplete="off" required>
+      </div>
+      <div class="field">
+        <label for="finish">Finish</label>
+        <input id="finish" value="Dallas, TX" placeholder="City, ST" autocomplete="off" required>
+      </div>
+      <div class="field small">
+        <label for="starting-fuel">Starting fuel (gal)</label>
+        <input id="starting-fuel" type="number" min="0" max="50" step="1" value="50">
+      </div>
+      <button id="submit" type="submit">Plan route</button>
+    </form>
+  </section>
+
+  <div id="error" role="alert"></div>
+  <div id="map" aria-label="Route map"></div>
+
+  <section class="stats" id="stats" hidden>
+    <div class="stat total">
+      <div class="label">Total fuel cost</div>
+      <div class="value" id="stat-cost">—</div>
+      <div class="sub" id="stat-cost-sub"></div>
+    </div>
+    <div class="stat">
+      <div class="label">Distance</div>
+      <div class="value" id="stat-distance">—</div>
+      <div class="sub" id="stat-duration"></div>
+    </div>
+    <div class="stat">
+      <div class="label">Fuel stops</div>
+      <div class="value" id="stat-stops">—</div>
+      <div class="sub" id="stat-candidates"></div>
+    </div>
+    <div class="stat">
+      <div class="label">Fuel purchased</div>
+      <div class="value" id="stat-gallons">—</div>
+      <div class="sub" id="stat-consumed"></div>
+    </div>
+  </section>
+
+  <section class="card" id="stops-card" hidden>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th><th>Stop</th><th>Mile</th><th>Price / gal</th>
+            <th>Gallons</th><th>Cost</th><th>Tank on arrival</th>
+          </tr>
+        </thead>
+        <tbody id="stops-body"></tbody>
+        <tfoot>
+          <tr>
+            <td colspan="4">Total spent en route</td>
+            <td id="foot-gallons"></td>
+            <td id="foot-cost"></td>
+            <td></td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+    <p class="note" id="assumptions"></p>
+  </section>
+</main>
+
+<script src="{% static 'fuelroute/leaflet/leaflet.js' %}"></script>
+<script>
+const map = L.map("map").setView([39.5, -98.35], 4);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 18,
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+}).addTo(map);
+let routeLayer = null;
+
+const $ = (id) => document.getElementById(id);
+const money = (v) => "$" + v.toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+
+function showError(message) {
+  const box = $("error");
+  box.textContent = message;
+  box.style.display = "block";
+}
+function clearError() { $("error").style.display = "none"; }
+
+async function plan(event) {
+  event.preventDefault();
+  clearError();
+  const button = $("submit");
+  button.disabled = true;
+  button.textContent = "Planning…";
+  const params = new URLSearchParams({
+    start: $("start").value,
+    finish: $("finish").value,
+    starting_fuel_gallons: $("starting-fuel").value || "50",
+    // Practicality filter for the UI: skip stops buying under 5 gallons.
+    // The API default (0) returns the pure mathematical optimum.
+    min_purchase_gallons: "5",
+  });
+  try {
+    const response = await fetch("/api/route/?" + params.toString());
+    const data = await response.json();
+    if (!response.ok) {
+      showError((data.error && data.error.message) || "Something went wrong. Please retry.");
+      return;
+    }
+    render(data);
+  } catch (err) {
+    showError("Could not reach the server. Is it still running?");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Plan route";
+  }
+}
+
+function render(data) {
+  if (routeLayer) routeLayer.remove();
+  routeLayer = L.layerGroup().addTo(map);
+
+  const latLngs = data.route.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
+  const line = L.polyline(latLngs, {color: "#0b6e4f", weight: 5, opacity: 0.85}).addTo(routeLayer);
+  const endpointIcon = (label, bg) => L.divIcon({className: "",
+    html: '<div class="endpoint-pin" style="background:' + bg + '">' + label + "</div>",
+    iconSize: [26, 26], iconAnchor: [13, 13]});
+  L.marker([data.start.lat, data.start.lng], {icon: endpointIcon("S", "#0b6e4f")}).addTo(routeLayer)
+    .bindPopup("<b>Start:</b> " + data.start.display_name);
+  L.marker([data.finish.lat, data.finish.lng], {icon: endpointIcon("F", "#16202b")}).addTo(routeLayer)
+    .bindPopup("<b>Finish:</b> " + data.finish.display_name);
+
+  data.stops.forEach((stop) => {
+    const icon = L.divIcon({className: "", html: '<div class="stop-pin">' + stop.stop_number + "</div>",
+                            iconSize: [26, 26], iconAnchor: [13, 13]});
+    L.marker([stop.lat, stop.lng], {icon}).addTo(routeLayer).bindPopup(
+      "<b>Stop " + stop.stop_number + ": " + stop.name + "</b><br>" +
+      stop.city + ", " + stop.state + " · mile " + stop.distance_from_start_miles + "<br>" +
+      stop.gallons_purchased + " gal @ " + money(stop.price_per_gallon) + " = <b>" + money(stop.cost_usd) + "</b>"
+    );
+  });
+  map.fitBounds(line.getBounds(), {padding: [30, 30]});
+
+  $("stats").hidden = false;
+  $("stat-cost").textContent = money(data.fuel.total_cost_usd);
+  $("stat-cost-sub").textContent = data.fuel.average_price_per_gallon
+    ? "avg " + money(data.fuel.average_price_per_gallon) + " / gal purchased" : "no fuel needed en route";
+  $("stat-distance").textContent = data.route.distance_miles.toLocaleString() + " mi";
+  $("stat-duration").textContent = "≈ " + data.route.duration_hours + " h driving";
+  $("stat-stops").textContent = data.stops.length;
+  $("stat-candidates").textContent = "chosen from " + data.meta.candidate_stations_considered + " stations near the route";
+  $("stat-gallons").textContent = data.fuel.gallons_purchased + " gal";
+  $("stat-consumed").textContent = data.fuel.gallons_consumed + " gal consumed in total";
+
+  $("stops-card").hidden = false;
+  $("stops-body").innerHTML = data.stops.map((stop) =>
+    "<tr>" +
+    "<td>" + stop.stop_number + "</td>" +
+    "<td>" + stop.name + '<div class="where">' + stop.city + ", " + stop.state +
+      " · " + stop.detour_from_route_miles + " mi off route</div></td>" +
+    "<td>" + stop.distance_from_start_miles + "</td>" +
+    "<td>" + money(stop.price_per_gallon) + "</td>" +
+    "<td>" + stop.gallons_purchased + "</td>" +
+    "<td><b>" + money(stop.cost_usd) + "</b></td>" +
+    "<td>" + stop.arrival_fuel_gallons + " gal</td>" +
+    "</tr>"
+  ).join("") || '<tr><td colspan="7">No fuel stops needed — the starting fuel covers this trip.</td></tr>';
+  $("foot-gallons").textContent = data.fuel.gallons_purchased + " gal";
+  $("foot-cost").textContent = money(data.fuel.total_cost_usd);
+  $("assumptions").textContent = data.meta.assumptions.join(" ");
+}
+
+$("plan-form").addEventListener("submit", plan);
+plan(new Event("submit"));  // show the default Chicago → Dallas plan on load
+</script>
+</body>
+</html>
