@@ -241,6 +241,8 @@ workers).
 
 ## Deployment (optional)
 
+**Render:** `render.yaml` is included — New → Blueprint, point it at this repo (free plan, generated secret key, one worker).
+
 Any Heroku-style host works: set `DJANGO_SECRET_KEY`, `DJANGO_DEBUG=false`,
 `DJANGO_ALLOWED_HOSTS=<your-host>` (see `.env.example`) and run the
 `Procfile` command (`gunicorn config.wsgi`). With `DJANGO_DEBUG=false` the
