@@ -13,7 +13,10 @@
   * { box-sizing: border-box; }
   body { margin: 0; font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
          color: var(--ink); background: var(--bg); }
-  header { background: var(--ink); color: #fff; padding: 18px 24px; }
+  header { background: var(--ink); color: #fff; padding: 18px 24px;
+           display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+  header .contact { color: #b9c7d4; font-size: 13px; text-decoration: none; }
+  header .contact:hover { color: #fff; text-decoration: underline; }
   header h1 { margin: 0; font-size: 20px; font-weight: 650; }
   header p { margin: 4px 0 0; color: #b9c7d4; font-size: 13px; }
   main { max-width: 1180px; margin: 0 auto; padding: 20px 16px 40px; }
@@ -56,8 +59,11 @@
 </head>
 <body>
 <header>
-  <h1>Optimal Fuel Stops</h1>
-  <p>Cheapest refuelling plan for a US road trip — 500-mile range, 10 mpg, prices from the provided truck-stop dataset.</p>
+  <div>
+    <h1>Optimal Fuel Stops</h1>
+    <p>Cheapest refuelling plan for a US road trip — 500-mile range, 10 mpg, prices from the provided truck-stop dataset.</p>
+  </div>
+  <a class="contact" href="mailto:hanishbansal12@gmail.com">Built by Hanish Bansal · hanishbansal12@gmail.com</a>
 </header>
 <main>
   <section class="card">
@@ -133,6 +139,8 @@
 const map = L.map("map").setView([39.5, -98.35], 4);
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   maxZoom: 18,
+  // OSM blocks tile requests without a Referer; Django's default policy (same-origin) strips it.
+  referrerPolicy: "strict-origin-when-cross-origin",
   attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
 }).addTo(map);
 let routeLayer = null;

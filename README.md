@@ -1,5 +1,7 @@
 # Optimal Fuel Stops — Backend Django Assessment
 
+**Author:** Hanish Bansal — [hanishbansal12@gmail.com](mailto:hanishbansal12@gmail.com)
+
 A Django API that, given a start and finish location in the USA, returns the
 driving route (as GeoJSON, plus a Leaflet map page) and the **minimum-cost
 set of fuel stops** along it, using the provided truck-stop price dataset.
