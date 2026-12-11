@@ -17,6 +17,9 @@ from .stations import load_truck_stops
 MILES_PER_GALLON = 10.0
 MAX_RANGE_MILES = 500.0
 TANK_CAPACITY_GALLONS = MAX_RANGE_MILES / MILES_PER_GALLON  # 50 gallons
+# Safety margin the plan never dips below (5% of the tank = 25 miles), on
+# top of charging each stop's off-route detour.
+RESERVE_GALLONS = 0.05 * TANK_CAPACITY_GALLONS
 
 DEFAULT_CORRIDOR_MILES = 15.0
 MAX_CORRIDOR_MILES = 50.0
@@ -39,6 +42,8 @@ def _plan_with_min_purchase(candidates, route_miles, starting_fuel, min_purchase
     a dollar); a station whose removal would make the route infeasible
     is kept.
     """
+    # A tank starting below the reserve can only keep what it has.
+    reserve = min(RESERVE_GALLONS, starting_fuel)
     protected: set[int] = set()
     while True:
         plan = plan_fuel_stops(
@@ -47,6 +52,7 @@ def _plan_with_min_purchase(candidates, route_miles, starting_fuel, min_purchase
             tank_capacity_gallons=TANK_CAPACITY_GALLONS,
             miles_per_gallon=MILES_PER_GALLON,
             starting_fuel_gallons=starting_fuel,
+            reserve_gallons=reserve,
         )
         if min_purchase <= 0:
             return plan
@@ -66,6 +72,7 @@ def _plan_with_min_purchase(candidates, route_miles, starting_fuel, min_purchase
                 tank_capacity_gallons=TANK_CAPACITY_GALLONS,
                 miles_per_gallon=MILES_PER_GALLON,
                 starting_fuel_gallons=starting_fuel,
+                reserve_gallons=reserve,
             )
         except InfeasibleRouteError:
             protected.add(id(victim))
@@ -118,6 +125,7 @@ def plan_trip(
         Station(
             distance_miles=c.distance_along_miles,
             price_per_gallon=c.stop.price_per_gallon,
+            detour_miles=c.detour_miles,
             meta={"corridor": c},
         )
         for c in corridor
@@ -163,10 +171,20 @@ def plan_trip(
             }
         )
 
-    # Count real Nominatim calls: bundled-dataset hits, raw coordinates
-    # and cache hits cost none.
+    # Count real Nominatim calls: bundled-dataset and cache hits cost none
+    # (raw coordinates cost one reverse lookup to confirm the country).
     geocoding_calls = sum(
-        1 for loc in (start, finish) if loc.source == "nominatim" and not loc.from_cache
+        1 for loc in (start, finish) if loc.source != "bundled_dataset" and not loc.from_cache
+    )
+
+    # Whole-trip fuel cost: money spent en route plus the fuel drawn from the
+    # starting tank (start - end), valued at the cheapest price near the route.
+    reference_price = min((c.stop.price_per_gallon for c in corridor), default=None)
+    trip_fuel_cost = (
+        plan.total_cost_usd
+        + (plan.starting_fuel_gallons - plan.ending_fuel_gallons) * reference_price
+        if reference_price is not None
+        else None
     )
 
     return {
@@ -197,6 +215,10 @@ def plan_trip(
             "gallons_consumed": _round(plan.gallons_consumed),
             "gallons_purchased": _round(plan.gallons_purchased),
             "total_cost_usd": _round(plan.total_cost_usd),
+            "trip_fuel_cost_usd": None if trip_fuel_cost is None else _round(trip_fuel_cost),
+            "starting_fuel_price_per_gallon": (
+                None if reference_price is None else _round(reference_price, 3)
+            ),
             "average_price_per_gallon": (
                 _round(plan.total_cost_usd / plan.gallons_purchased, 3)
                 if plan.gallons_purchased > 0
@@ -207,6 +229,7 @@ def plan_trip(
         "meta": {
             "candidate_stations_considered": len(corridor),
             "corridor_miles": corridor_miles,
+            "reserve_gallons": _round(min(RESERVE_GALLONS, plan.starting_fuel_gallons)),
             "min_purchase_gallons": min_purchase_gallons,
             "external_calls": {
                 "geocoding_nominatim": geocoding_calls,
@@ -214,14 +237,16 @@ def plan_trip(
             },
             "assumptions": [
                 "Vehicle starts with the stated starting fuel (full tank by default); "
-                "that fuel is not charged to the trip — total_cost_usd is money spent en route.",
+                "that fuel is not charged to total_cost_usd (money spent en route). "
+                "trip_fuel_cost_usd adds the fuel drawn from the starting tank, valued at "
+                "starting_fuel_price_per_gallon (the cheapest price near the route).",
                 "Station coordinates are city centres from the bundled GeoNames dataset; "
-                "detours off the route are reported per stop but not charged extra fuel.",
+                "each stop's detour off the route (there and back) is charged as fuel, "
+                "and the tank never drops below a 5% (2.5-gallon) reserve.",
                 "Prices are the retail prices from the provided CSV, treated as current.",
             ],
         },
     }
-
 
 
 def _downsample(coordinates: list, max_points: int) -> list:

@@ -6,9 +6,17 @@ set of fuel stops** along it, using the provided truck-stop price dataset.
 
 Vehicle assumptions from the brief: **500-mile maximum range, 10 mpg**
 (so a 50-gallon tank). The vehicle is assumed to **start with a full tank**
-(parameterisable — see below); that starting fuel is not charged to the
-trip, so `total_cost_usd` is money spent en route. Total fuel *consumed* is
-reported alongside it.
+(parameterisable — see below). Two cost figures are returned:
+
+- `total_cost_usd` — money spent at the planned stops (the optimised
+  quantity). A short trip covered by the starting tank shows **$0** here.
+- `trip_fuel_cost_usd` — the whole trip's fuel cost: `total_cost_usd` plus
+  the fuel drawn from the starting tank (starting minus ending gallons),
+  valued at `starting_fuel_price_per_gallon`, the **cheapest price among
+  stations near the route** (`null` if no station is near the route).
+
+Plans keep a **5% reserve (2.5 gal, 25 miles)** in the tank at all times,
+and every stop's off-route detour (there and back) is charged as fuel.
 
 ## Quick start
 
@@ -25,7 +33,7 @@ Then open <http://127.0.0.1:8000/> for the map UI, or call the API:
 curl "http://127.0.0.1:8000/api/route/?start=Chicago,%20IL&finish=Dallas,%20TX"
 ```
 
-Run the tests (22 tests, no network needed — external services are mocked):
+Run the tests (34 tests, no network needed — external services are mocked):
 
 ```bash
 python manage.py test
@@ -37,7 +45,7 @@ python manage.py test
 
 | Parameter | Required | Default | Meaning |
 |---|---|---|---|
-| `start` | yes | — | `City, ST`, `City, State`, unambiguous `City`, or `lat,lng` |
+| `start` | yes | — | `City, ST`, `City, State`, any US place/address (Nominatim), or `lat,lng` |
 | `finish` | yes | — | same formats as `start` |
 | `starting_fuel_gallons` | no | `50` (full) | fuel in the tank at departure, 0–50 |
 | `corridor_miles` | no | `15` | how far from the route to search for stations, 1–50 |
@@ -56,21 +64,26 @@ Example response (Chicago → Dallas, geometry trimmed):
   },
   "vehicle": {"miles_per_gallon": 10.0, "tank_capacity_gallons": 50.0,
               "max_range_miles": 500.0, "starting_fuel_gallons": 50.0,
-              "ending_fuel_gallons": 0.0},
-  "fuel": {"gallons_consumed": 96.69, "gallons_purchased": 46.69,
-           "total_cost_usd": 134.82, "average_price_per_gallon": 2.887},
+              "ending_fuel_gallons": 2.5},
+  "fuel": {"gallons_consumed": 99.99, "gallons_purchased": 52.49,
+           "total_cost_usd": 151.74, "trip_fuel_cost_usd": 282.63,
+           "starting_fuel_price_per_gallon": 2.756, "average_price_per_gallon": 2.891},
   "stops": [
     {"stop_number": 1, "name": "Hucks Food & Fuel #379", "city": "Marion", "state": "IL",
-     "distance_from_start_miles": 321.3, "detour_from_route_miles": 1.4,
-     "price_per_gallon": 2.929, "gallons_purchased": 29.49, "cost_usd": 86.38,
-     "arrival_fuel_gallons": 17.87, "departure_fuel_gallons": 47.36},
+     "distance_from_start_miles": 316.2, "detour_from_route_miles": 1.4,
+     "price_per_gallon": 2.929, "gallons_purchased": 31.76, "cost_usd": 93.03,
+     "arrival_fuel_gallons": 18.24, "departure_fuel_gallons": 50.0},
     "… 4 more stops …"
   ],
-  "meta": {"candidate_stations_considered": 101, "corridor_miles": 15,
+  "meta": {"candidate_stations_considered": 96, "corridor_miles": 15, "reserve_gallons": 2.5,
            "external_calls": {"geocoding_nominatim": 0, "routing_osrm": 1},
            "assumptions": ["…"]}
 }
 ```
+
+`gallons_consumed` includes detour driving, and `arrival_fuel_gallons` is
+the tank on reaching the forecourt, so `starting + purchased - consumed =
+ending` holds exactly.
 
 ### `GET /api/health/`
 
@@ -88,8 +101,9 @@ Every error has the same shape, with a stable machine-readable `code`:
 |---|---|---|
 | 400 | `invalid_request` | missing/invalid parameters, start == finish |
 | 400 | `location_not_found` | place not found, or outside the USA |
-| 422 | `route_infeasible` | a leg with no station exceeds the 500-mile range (gap location in `details`) |
-| 502 | `upstream_unavailable` | OSRM/Nominatim unreachable or no driving route exists |
+| 422 | `route_infeasible` | no reachable station within range (keeping the reserve) for some stretch (gap location in `details`) |
+| 422 | `no_route` | no road route exists between the points (e.g. to Hawaii) |
+| 502 | `upstream_unavailable` | OSRM/Nominatim unreachable or returned an error |
 
 ## How it works
 
@@ -101,9 +115,11 @@ start/finish ──► geocode ──► OSRM route (1 call) ──► corridor 
    ~21.5k US cities (derived from the GeoNames `cities500` extract,
    CC BY 4.0) — zero external calls for the common case. Anything else
    (street addresses, ambiguous names) falls back to **Nominatim**
-   (OpenStreetMap, free, no key), with results cached for 30 days and a
-   descriptive User-Agent per its usage policy. Raw `lat,lng` is accepted
-   directly. Locations outside the USA are rejected.
+   (OpenStreetMap, free, no key, restricted to `countrycodes=us`), with
+   results cached for 30 days, a descriptive User-Agent, and calls spaced
+   at least 1 s apart per process, per its usage policy. Raw `lat,lng` is
+   checked with one cached Nominatim reverse lookup, so points in Canada
+   or Mexico are rejected even though they sit inside the US bounding box.
 2. **Routing.** Exactly **one call** to the free **OSRM** public server
    returns geometry, distance and duration together; responses are cached
    by endpoint coordinates. The API reports its external-call counts in
@@ -118,7 +134,10 @@ start/finish ──► geocode ──► OSRM route (1 call) ──► corridor 
    8,151 rows → **3,332 candidate stations**.
 4. **Corridor matching.** Stations within `corridor_miles` (default 15) of
    the route polyline are kept, each with its distance *along* the route
-   and its detour distance from the route. Segments are grid-indexed so a
+   (haversine polyline length, scaled to OSRM's distance) and its detour
+   distance from the route (measured in a plane centred on the station, so
+   long north–south routes stay accurate). Stations behind the start or
+   past the finish are dropped. Segments are grid-indexed so a
    coast-to-coast route against all stations resolves in milliseconds.
 5. **Optimisation.** See below.
 
@@ -150,31 +169,46 @@ stack. Corridor matching is effectively O(stations + route segments) via
 the grid index. A typical request completes in ~1 s, dominated by the
 single OSRM call; cached repeats are ~0.1 s.
 
+**Detours and reserve.** All fuel quantities are measured on the route: a
+station counts as reachable only if its detour can be driven on top of the
+leg, filling there leaves `tank - detour` once back on the route, and the
+purchase includes the fuel for the detour both ways. Stations whose detour
+would breach the reserve are skipped. The plan never lets the tank fall
+below the reserve (`RESERVE_GALLONS` in `planner.py`, 5% of the tank; if
+the starting fuel is below that, the starting fuel is the floor). The
+lookahead rule itself is unchanged: it is exactly optimal with zero
+detours, and with detours of a few miles it is a close approximation.
+
 The test suite cross-checks the optimiser against a brute-force dynamic
-program on 300 random instances (exact agreement on cost), plus tank-level
-invariants on every leg.
+program on 300 random instances (exact agreement on cost), and on 300
+random instances with detours and a reserve (same feasible/infeasible
+verdict as an exhaustive search, tank never below the reserve), plus
+tank-level invariants on every leg.
 
 ### Practicality filter
 
 The pure optimum sometimes includes stops buying a fraction of a gallon to
-chase a few cents (Chicago → Dallas: a 0.31-gallon stop 3 miles from the
-destination). `min_purchase_gallons` prunes such stops — remove the
+chase a few cents (Chicago → Dallas: a 1.65-gallon stop 13 miles before a
+cheaper one). `min_purchase_gallons` prunes such stops — remove the
 smallest sub-threshold stop, re-optimise, repeat — at a documented,
 typically sub-dollar cost (Chicago → Dallas with `min_purchase_gallons=5`:
-2 stops instead of 5, $134.99 instead of $134.82). The API default is `0`
-(the true optimum); the map UI uses `5`.
+3 stops instead of 5, $152.61 instead of $151.74). The API default is `0`
+(the true optimum); the map UI uses `5`. Independently of this setting, no
+stop ever buys less than 0.05 gal (smaller top-ups are rounded up).
 
 ## Assumptions and limitations
 
-- **Starting fuel** defaults to a full tank and is not charged to the trip;
-  `gallons_consumed` lets you reconstruct the full trip fuel cost.
+- **Starting fuel** defaults to a full tank and is not charged to
+  `total_cost_usd`; `trip_fuel_cost_usd` values it at the cheapest price
+  near the route. A starting tank of 0 gal is infeasible: every station is
+  some distance off the route.
 - **Station coordinates are city centres**, not exact forecourts, so
-  distance-along-route and detour figures are approximate. Detours are
-  reported per stop but not charged extra fuel.
+  distance-along-route and detour figures are approximate. Detours (there
+  and back) are charged as fuel.
 - **Prices** are taken from the CSV as-is (retail price per gallon).
 - ~10% of truck stops (tiny places absent from GeoNames) are not
   candidates. In practice the corridor still contains far more stations
-  than a route needs (101 for Chicago → Dallas, 243 for LA → NYC).
+  than a route needs (96 for Chicago → Dallas, 243 for LA → NYC).
 - Public OSRM/Nominatim servers are demo/rate-limited; base URLs are
   settings (`OSRM_BASE_URL`, `NOMINATIM_BASE_URL`) so production can point
   at self-hosted instances.
@@ -209,27 +243,31 @@ workers).
 
 Any Heroku-style host works: set `DJANGO_SECRET_KEY`, `DJANGO_DEBUG=false`,
 `DJANGO_ALLOWED_HOSTS=<your-host>` (see `.env.example`) and run the
-`Procfile` command (`gunicorn config.wsgi`). Set `OUTBOUND_USER_AGENT` to
-include a real contact address before exposing it publicly (Nominatim
-policy).
+`Procfile` command (`gunicorn config.wsgi`). With `DJANGO_DEBUG=false` the
+app refuses to start without `DJANGO_SECRET_KEY`. The default
+`OUTBOUND_USER_AGENT` (app name + repository URL) satisfies Nominatim;
+override it to add a contact address for heavy use. The 1 request/second
+Nominatim throttle is per process, so keep public-server traffic to a
+single worker or point `NOMINATIM_BASE_URL` at your own instance.
 
 ## Demo script (for the Loom, ≤5 min)
 
 1. **Map first (30 s).** Open `/` — Chicago → Dallas loads automatically.
-   Point at the route, the numbered stops, the highlighted total cost, and
+   Point at the route, the numbered stops, the highlighted trip fuel cost (money spent en route underneath), and
    the stops table (price / gallons / cost per stop).
 2. **Postman (90 s).** `GET /api/route/?start=Chicago, IL&finish=Dallas, TX`
    — walk the response top-down: route distance + GeoJSON geometry, fuel
    totals, stops with gallons and cost, `meta.external_calls` showing
    **one** routing call and zero geocoding calls. Note the tiny
    cent-chasing stops, then add `&min_purchase_gallons=5` and show the
-   plan collapse to 2 stops for $0.17 more.
+   plan collapse to 3 stops for $0.87 more.
 3. **Scale (30 s).** `start=Los Angeles, CA&finish=New York, NY&min_purchase_gallons=5`
-   — 2,793 miles, 11 stops, every leg under the 500-mile range, ~2 s.
-4. **Errors (30 s).** Same start/finish → clean 400; London coordinates →
-   "outside the USA"; show the `code`/`message`/`details` shape.
+   — 2,793 miles, 11 stops, never below the 2.5-gal reserve, ~2 s.
+4. **Errors (30 s).** Same start/finish → clean 400; Toronto coordinates
+   (`43.65,-79.38`) → "outside the USA"; Chicago → Honolulu → 422
+   `no_route`; show the `code`/`message`/`details` shape.
 5. **Code tour (90 s).** `services/optimizer.py` (lookahead rule + proof
    sketch in the docstring), `services/corridor.py` (grid index),
    `services/clients.py` (one OSRM call, cached; bundled geocoding first),
-   then `python manage.py test` — 22 tests including the brute-force DP
+   then `python manage.py test` — 34 tests including the brute-force DP
    optimality cross-check.

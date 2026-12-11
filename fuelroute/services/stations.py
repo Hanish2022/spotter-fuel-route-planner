@@ -80,14 +80,17 @@ def lookup_city(city: str, state: str) -> tuple[float, float] | None:
     return _city_coordinates().get((_normalise_city(city), state.strip().upper()))
 
 
+@lru_cache(maxsize=1)
+def _cities_by_name() -> dict[str, list[tuple[str, float, float]]]:
+    by_name: dict[str, list[tuple[str, float, float]]] = {}
+    for (name, state), (lat, lng) in _city_coordinates().items():
+        by_name.setdefault(name, []).append((state, lat, lng))
+    return by_name
+
+
 def lookup_city_any_state(city: str) -> list[tuple[str, float, float]]:
     """All (state, lat, lng) matches for a city name, for stateless input."""
-    normalised = _normalise_city(city)
-    return [
-        (state, lat, lng)
-        for (name, state), (lat, lng) in _city_coordinates().items()
-        if name == normalised
-    ]
+    return list(_cities_by_name().get(_normalise_city(city), ()))
 
 
 @lru_cache(maxsize=1)

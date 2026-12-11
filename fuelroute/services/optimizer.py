@@ -47,6 +47,20 @@ it is burned first and is not charged to the trip.  The optimiser therefore
 minimises money *spent en route*; callers also receive total fuel consumed
 so the full trip cost can be reconstructed if desired.
 
+Detours and reserve
+-------------------
+Stations sit off the route (``Station.detour_miles``, one way).  Stopping
+at one costs the drive there and back, so every fuel quantity above is
+measured *on the route*: reaching a station requires its detour on top of
+the leg, filling there leaves ``tank - detour`` once back on the route, and
+the purchase includes the fuel for both directions.  A station whose
+detour cannot be driven without breaching the reserve is skipped.  The plan
+never lets the tank fall below ``reserve_gallons`` (on arrival at any
+station or at the destination).  The lookahead rule is unchanged; it is
+exactly optimal when detours are zero (the tested case), and with detours
+of a few miles it remains a close approximation, since a detour can only
+make a stop slightly more expensive.
+
 Complexity: O(n) time after sorting stations by distance (the
 next-cheaper-or-equal station for every station is found in one pass with a
 monotonic stack), O(n) memory.
@@ -57,6 +71,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 _EPS = 1e-9
+# Smaller purchases are rounded up to this, so no stop ever shows "0.0 gal".
+MIN_PURCHASE_GALLONS = 0.05
 
 
 class InfeasibleRouteError(ValueError):
@@ -82,6 +98,7 @@ class Station:
 
     distance_miles: float  # distance from route start, along the route
     price_per_gallon: float
+    detour_miles: float = 0.0  # one way, route to station; a stop drives it twice
     # Opaque payload (name, city, coordinates, ...) carried through to the
     # result untouched; the optimiser never inspects it.
     meta: dict = field(default_factory=dict)
@@ -128,6 +145,7 @@ def plan_fuel_stops(
     tank_capacity_gallons: float = 50.0,
     miles_per_gallon: float = 10.0,
     starting_fuel_gallons: float | None = None,
+    reserve_gallons: float = 0.0,
 ) -> FuelPlan:
     """Return the minimum-cost refuelling plan for a route.
 
@@ -136,10 +154,10 @@ def plan_fuel_stops(
     sit at (nearly) the same distance, only the cheapest is kept, since a
     pricier station at the same point can never be part of an optimal plan.
 
-    Raises :class:`InfeasibleRouteError` if some leg cannot be covered:
-    either the starting fuel cannot reach the first station/destination, or
-    two consecutive refuelling opportunities are farther apart than the
-    vehicle's range.
+    Raises :class:`InfeasibleRouteError` if some leg cannot be covered
+    while keeping ``reserve_gallons`` in the tank: either the starting fuel
+    cannot reach a station/the destination, or the gap between reachable
+    refuelling opportunities exceeds the vehicle's range.
     """
     if route_distance_miles < 0:
         raise ValueError("route_distance_miles must be non-negative")
@@ -149,8 +167,11 @@ def plan_fuel_stops(
         starting_fuel_gallons = tank_capacity_gallons
     if not 0 <= starting_fuel_gallons <= tank_capacity_gallons:
         raise ValueError("starting fuel must be between 0 and tank capacity")
+    if not 0 <= reserve_gallons <= starting_fuel_gallons:
+        raise ValueError("reserve must be between 0 and the starting fuel")
 
     range_miles = tank_capacity_gallons * miles_per_gallon
+    reserve = reserve_gallons
 
     # Sort, drop out-of-route stations, keep cheapest per location.
     usable = sorted(
@@ -162,85 +183,122 @@ def plan_fuel_stops(
         if deduped and station.distance_miles - deduped[-1].distance_miles < 1e-6:
             continue  # same spot as the previous (cheaper) station
         deduped.append(station)
-    usable = deduped
 
-    # Feasibility: every consecutive pair of refuelling opportunities must
-    # be within range.  The first leg is limited by the starting fuel, the
-    # rest by a full tank.
-    first_target = usable[0].distance_miles if usable else route_distance_miles
-    if first_target > starting_fuel_gallons * miles_per_gallon + _EPS:
-        raise InfeasibleRouteError(
-            "Starting fuel is not enough to reach the first fuel station "
-            f"({first_target:.0f} miles away) or the destination.",
-            gap_start_miles=0.0,
-            gap_end_miles=first_target,
-        )
-    points = [s.distance_miles for s in usable] + [route_distance_miles]
-    for prev, nxt in zip(points, points[1:]):
-        if nxt - prev > range_miles + _EPS:
-            raise InfeasibleRouteError(
-                f"No fuel station for {nxt - prev:.0f} miles "
-                f"(from mile {prev:.0f} to mile {nxt:.0f}), which exceeds "
-                f"the vehicle range of {range_miles:.0f} miles.",
-                gap_start_miles=prev,
-                gap_end_miles=nxt,
+    def gap_error(prev: float | None, nxt: float) -> InfeasibleRouteError:
+        if prev is None:
+            message = (
+                "Starting fuel is not enough to reach the first fuel station "
+                f"({nxt:.1f} miles along the route) or the destination"
             )
+        else:
+            message = (
+                f"No reachable fuel station for {nxt - prev:.0f} miles "
+                f"(from mile {prev:.0f} to mile {nxt:.0f}); the vehicle range "
+                f"is {range_miles:.0f} miles"
+            )
+        return InfeasibleRouteError(
+            f"{message}, keeping a {reserve:.1f}-gallon reserve.",
+            gap_start_miles=prev or 0.0,
+            gap_end_miles=nxt,
+        )
+
+    # Feasibility sweep: track the farthest route mile reachable with the
+    # reserve intact, filling up at every station that can be reached.
+    # Stations whose detour cannot be driven are dropped.
+    reach = (starting_fuel_gallons - reserve) * miles_per_gallon
+    last_stop: float | None = None
+    reachable: list[Station] = []
+    for station in usable:
+        if station.distance_miles > reach + _EPS:
+            raise gap_error(last_stop, station.distance_miles)
+        if station.distance_miles + station.detour_miles > reach + _EPS:
+            continue
+        reachable.append(station)
+        last_stop = station.distance_miles
+        reach = max(
+            reach,
+            station.distance_miles
+            + (tank_capacity_gallons - reserve) * miles_per_gallon
+            - station.detour_miles,
+        )
+    if route_distance_miles > reach + _EPS:
+        raise gap_error(last_stop, route_distance_miles)
+    usable = reachable
 
     # The destination acts as a station with price 0: never buy fuel that
     # would still be in the tank on arrival.
     prices = [s.price_per_gallon for s in usable] + [0.0]
-    distances = points
+    distances = [s.distance_miles for s in usable] + [route_distance_miles]
+    detour_gallons = [s.detour_miles / miles_per_gallon for s in usable] + [0.0]
     next_cheaper = _next_cheaper_or_equal(prices)
 
     stops: list[FuelStop] = []
-    fuel = starting_fuel_gallons
+    fuel = starting_fuel_gallons  # in the tank, measured on the route
     position = 0.0
+    last_stop = None
     total_cost = 0.0
     gallons_purchased = 0.0
+    detour_fuel = 0.0
 
     for i, station in enumerate(usable):
-        # Drive from the previous point to this station.
+        # Drive from the previous point to this station's route point.
         fuel -= (station.distance_miles - position) / miles_per_gallon
         position = station.distance_miles
-        arrival_fuel = fuel
+        if fuel < reserve - _EPS:  # safety net; the sweep above should prevent it
+            raise gap_error(last_stop, position)
+        detour = detour_gallons[i]
 
+        remaining = (route_distance_miles - position) / miles_per_gallon + reserve
         target_index = next_cheaper[i]
-        if target_index is not None and (
-            distances[target_index] - position <= range_miles + _EPS
-        ):
+        target_need = None
+        if target_index is not None:
+            # Never more than finishing needs: the target's detour is wasted
+            # if the tank already reaches the destination.
+            target_need = min(
+                remaining,
+                (distances[target_index] - position) / miles_per_gallon
+                + detour_gallons[target_index]
+                + reserve,
+            )
+        if target_need is not None and target_need <= tank_capacity_gallons - detour + _EPS:
             # A cheaper-or-equal station (or the destination) is reachable:
             # carry only enough fuel to get there.
-            desired_departure = (distances[target_index] - position) / miles_per_gallon
+            desired_departure = target_need
         else:
             # This is the cheapest fuel available for the next tankful:
             # fill up (but never more than needed to finish the route).
-            remaining = (route_distance_miles - position) / miles_per_gallon
-            desired_departure = min(tank_capacity_gallons, remaining)
+            desired_departure = min(tank_capacity_gallons - detour, remaining)
 
-        buy = max(0.0, desired_departure - fuel)
-        buy = min(buy, tank_capacity_gallons - fuel)
-        if buy > _EPS:
-            cost = buy * station.price_per_gallon
-            stops.append(
-                FuelStop(
-                    station=station,
-                    gallons_purchased=buy,
-                    cost_usd=cost,
-                    arrival_fuel_gallons=arrival_fuel,
-                    departure_fuel_gallons=fuel + buy,
-                )
+        if desired_departure - fuel <= _EPS or fuel - detour < reserve - _EPS:
+            continue  # nothing needed here, or the detour would breach the reserve
+        arrival_fuel = fuel - detour
+        buy = max(desired_departure - fuel + 2 * detour, MIN_PURCHASE_GALLONS)
+        buy = min(buy, tank_capacity_gallons - arrival_fuel)
+        cost = buy * station.price_per_gallon
+        stops.append(
+            FuelStop(
+                station=station,
+                gallons_purchased=buy,
+                cost_usd=cost,
+                arrival_fuel_gallons=arrival_fuel,
+                departure_fuel_gallons=arrival_fuel + buy,
             )
-            total_cost += cost
-            gallons_purchased += buy
-            fuel += buy
+        )
+        total_cost += cost
+        gallons_purchased += buy
+        detour_fuel += 2 * detour
+        fuel = arrival_fuel + buy - detour
+        last_stop = position
 
     fuel -= (route_distance_miles - position) / miles_per_gallon
+    if fuel < reserve - _EPS:
+        raise gap_error(last_stop, route_distance_miles)
 
     return FuelPlan(
         stops=tuple(stops),
         total_cost_usd=total_cost,
         gallons_purchased=gallons_purchased,
-        gallons_consumed=route_distance_miles / miles_per_gallon,
+        gallons_consumed=route_distance_miles / miles_per_gallon + detour_fuel,
         starting_fuel_gallons=starting_fuel_gallons,
         ending_fuel_gallons=max(fuel, 0.0),
     )

@@ -5,7 +5,9 @@
   caching of results; all three are honoured here.  Only the two endpoint
   locations are ever geocoded — truck stops use bundled coordinates (see
   ``stations.py``), so a request costs at most two geocoding calls, and
-  zero on a cache hit or when the caller passes ``lat,lng`` directly.
+  zero on a cache hit.  Raw ``lat,lng`` input costs one cached reverse
+  lookup to confirm the point is in the USA.  Calls are spaced at least
+  one second apart per process.
 * **Routing — OSRM** public demo server.  Free, no API key.  Exactly one
   routing call per API request (geometry + distance + duration in a single
   response), cached by rounded endpoint coordinates.
@@ -19,18 +21,20 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
+import time
 from dataclasses import dataclass
 
 import requests
 from django.conf import settings
 from django.core.cache import cache
 
-from .errors import LocationNotFoundError, UpstreamServiceError
+from .errors import LocationNotFoundError, NoRouteError, UpstreamServiceError
 from .stations import lookup_city, lookup_city_any_state
 
-# Rough bounding box for the USA including Alaska and Hawaii.  The
-# assessment specifies start/finish within the USA; anything outside is
-# rejected with a clear error instead of producing a nonsense route.
+# Rough bounding box for the USA including Alaska and Hawaii: a cheap
+# first rejection.  It also covers southern Canada and northern Mexico, so
+# raw coordinates are additionally checked by reverse geocoding.
 US_BOUNDS = {"min_lat": 18.0, "max_lat": 72.0, "min_lng": -172.0, "max_lng": -66.0}
 
 _LAT_LNG_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$")
@@ -63,16 +67,66 @@ def _headers() -> dict:
     return {"User-Agent": settings.OUTBOUND_USER_AGENT, "Accept": "application/json"}
 
 
+_NOMINATIM_MIN_INTERVAL_SECONDS = 1.0  # Nominatim usage policy: max 1 req/s
+_nominatim_lock = threading.Lock()
+_nominatim_last_call = 0.0
+
+
+def _nominatim_get(path: str, params: dict):
+    """GET a Nominatim endpoint, at most one request per second per process."""
+    global _nominatim_last_call
+    try:
+        with _nominatim_lock:
+            wait = _nominatim_last_call + _NOMINATIM_MIN_INTERVAL_SECONDS - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            try:
+                response = requests.get(
+                    f"{settings.NOMINATIM_BASE_URL}/{path}",
+                    params={**params, "format": "json"},
+                    headers=_headers(),
+                    timeout=settings.OUTBOUND_TIMEOUT_SECONDS,
+                )
+            finally:
+                _nominatim_last_call = time.monotonic()
+        response.raise_for_status()
+        return response.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise UpstreamServiceError(
+            "The geocoding service (Nominatim) could not be reached. "
+            "Please retry, or pass a US 'City, ST'."
+        ) from exc
+
+
+def _outside_usa(query: str, lat: float, lng: float) -> LocationNotFoundError:
+    return LocationNotFoundError(
+        f"'{query}' appears to be outside the USA; "
+        "start and finish must both be within the USA.",
+        details={"query": query, "lat": lat, "lng": lng},
+    )
+
+
 def _check_us_bounds(query: str, lat: float, lng: float) -> None:
     if not (
         US_BOUNDS["min_lat"] <= lat <= US_BOUNDS["max_lat"]
         and US_BOUNDS["min_lng"] <= lng <= US_BOUNDS["max_lng"]
     ):
-        raise LocationNotFoundError(
-            f"'{query}' appears to be outside the USA; "
-            "start and finish must both be within the USA.",
-            details={"query": query, "lat": lat, "lng": lng},
-        )
+        raise _outside_usa(query, lat, lng)
+
+
+def _check_coordinates_in_us(query: str, lat: float, lng: float) -> bool:
+    """Reject raw coordinates outside the USA; return True on a cache hit."""
+    _check_us_bounds(query, lat, lng)
+    cache_key = f"country:{lat:.3f},{lng:.3f}"
+    country = cache.get(cache_key)
+    from_cache = country is not None
+    if not from_cache:
+        result = _nominatim_get("reverse", {"lat": lat, "lon": lng, "zoom": 3})
+        country = result.get("address", {}).get("country_code", "")
+        cache.set(cache_key, country, timeout=60 * 60 * 24 * 30)
+    if country != "us":
+        raise _outside_usa(query, lat, lng)
+    return from_cache
 
 
 STATE_NAMES = {
@@ -133,9 +187,10 @@ def geocode(query: str) -> GeocodedLocation:
     match = _LAT_LNG_RE.match(query)
     if match:
         lat, lng = float(match.group(1)), float(match.group(2))
-        _check_us_bounds(query, lat, lng)
+        from_cache = _check_coordinates_in_us(query, lat, lng)
         return GeocodedLocation(
-            query=query, lat=lat, lng=lng, display_name=query, source="coordinates"
+            query=query, lat=lat, lng=lng, display_name=query,
+            from_cache=from_cache, source="coordinates",
         )
 
     local = _geocode_locally(query)
@@ -147,20 +202,7 @@ def geocode(query: str) -> GeocodedLocation:
     if cached is not None:
         return GeocodedLocation(**{**cached, "from_cache": True})
 
-    try:
-        response = requests.get(
-            f"{settings.NOMINATIM_BASE_URL}/search",
-            params={"q": query, "format": "json", "limit": 1, "countrycodes": "us"},
-            headers=_headers(),
-            timeout=settings.OUTBOUND_TIMEOUT_SECONDS,
-        )
-        response.raise_for_status()
-        results = response.json()
-    except (requests.RequestException, ValueError) as exc:
-        raise UpstreamServiceError(
-            "The geocoding service (Nominatim) could not be reached. "
-            "Please retry, or pass coordinates as 'lat,lng'."
-        ) from exc
+    results = _nominatim_get("search", {"q": query, "limit": 1, "countrycodes": "us"})
 
     if not results:
         raise LocationNotFoundError(
@@ -213,16 +255,23 @@ def fetch_route(start: GeocodedLocation, finish: GeocodedLocation) -> RouteResul
             headers=_headers(),
             timeout=settings.OUTBOUND_TIMEOUT_SECONDS,
         )
-        response.raise_for_status()
-        payload = response.json()
+        payload = response.json()  # OSRM puts NoRoute etc. in a 400 JSON body
     except (requests.RequestException, ValueError) as exc:
         raise UpstreamServiceError(
             "The routing service (OSRM) could not be reached. Please retry."
         ) from exc
 
-    if payload.get("code") != "Ok" or not payload.get("routes"):
+    if payload.get("code") in ("NoRoute", "NoSegment") or (
+        payload.get("code") == "Ok" and not payload.get("routes")
+    ):
+        raise NoRouteError(
+            "No driving route exists between those locations "
+            "(e.g. one of them is on an island with no road connection).",
+            details={"osrm_code": payload.get("code")},
+        )
+    if not response.ok or payload.get("code") != "Ok":
         raise UpstreamServiceError(
-            "No driving route could be found between those locations.",
+            "The routing service (OSRM) returned an error. Please retry.",
             details={"osrm_code": payload.get("code")},
         )
 

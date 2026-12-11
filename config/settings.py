@@ -13,6 +13,8 @@ cache (swap CACHES for Redis if running multiple workers).
 import os
 from pathlib import Path
 
+from django.core.exceptions import ImproperlyConfigured
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 
@@ -20,8 +22,10 @@ def _env_bool(name: str, default: bool) -> bool:
     return os.environ.get(name, str(default)).strip().lower() in {"1", "true", "yes", "on"}
 
 
-SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "dev-only-insecure-key-change-me")
 DEBUG = _env_bool("DJANGO_DEBUG", True)
+SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY") or ("dev-only-insecure-key-change-me" if DEBUG else "")
+if not SECRET_KEY:
+    raise ImproperlyConfigured("DJANGO_SECRET_KEY must be set when DJANGO_DEBUG is off.")
 ALLOWED_HOSTS = [
     host.strip()
     for host in os.environ.get("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
@@ -79,11 +83,12 @@ USE_TZ = True
 # --- External services (free, no API keys) ---------------------------------
 # Point these at self-hosted instances for production traffic; the public
 # servers are demo/rate-limited.  The User-Agent identifies the app to
-# Nominatim as its usage policy requires — set OUTBOUND_USER_AGENT to
-# include a real contact address before deploying publicly.
+# Nominatim as its usage policy requires (an app name plus a URL; generic
+# or placeholder agents get HTTP 403).  Override with OUTBOUND_USER_AGENT.
 NOMINATIM_BASE_URL = os.environ.get("NOMINATIM_BASE_URL", "https://nominatim.openstreetmap.org")
 OSRM_BASE_URL = os.environ.get("OSRM_BASE_URL", "https://router.project-osrm.org")
 OUTBOUND_USER_AGENT = os.environ.get(
-    "OUTBOUND_USER_AGENT", "spotter-fuel-route-assessment/1.0 (Django; contact: set-me@example.com)"
+    "OUTBOUND_USER_AGENT",
+    "spotter-fuel-route-planner/1.0 (+https://github.com/Hanish2022/spotter-fuel-route-planner)",
 )
 OUTBOUND_TIMEOUT_SECONDS = float(os.environ.get("OUTBOUND_TIMEOUT_SECONDS", "15"))

@@ -38,6 +38,11 @@ class InfeasibleRouteApiError(ApiError):
     code = "route_infeasible"
 
 
+class NoRouteError(ApiError):
+    status = 422
+    code = "no_route"
+
+
 class UpstreamServiceError(ApiError):
     status = 502
     code = "upstream_unavailable"

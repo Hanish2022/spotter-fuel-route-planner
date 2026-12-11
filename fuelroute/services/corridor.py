@@ -6,17 +6,22 @@ distance *along* the route (the optimiser's input).
 
 Implementation notes
 --------------------
-* Coordinates are projected once into a local equirectangular plane
-  (x = lng * cos(mean latitude), y = lat, both scaled to miles).  Over the
-  span of a single route this is accurate to well under 1% — far below the
-  precision of the city-centre station coordinates — and it turns every
-  distance into plain Euclidean geometry.
-* Route segments are bucketed into a uniform grid whose cell size equals
-  the corridor width, so each station only tests segments in its own and
-  neighbouring cells instead of the whole polyline.  A coast-to-coast route
-  against ~6k stations resolves in milliseconds.
-* Distance-along-route is measured on the polyline and then scaled so the
-  polyline's total length matches OSRM's authoritative route distance.
+* Route segments are bucketed into a uniform grid (cell size = corridor
+  width) in one equirectangular plane using the cosine of the route's
+  *highest* latitude.  That plane never overstates east-west distances, so
+  every segment within the corridor of a station is in the station's cell
+  or a neighbouring one.  A coast-to-coast route against ~3k stations
+  resolves in milliseconds.
+* The exact station-to-segment distance is then computed in a plane
+  centred on the station (its own latitude's cosine), which is accurate to
+  well under 0.1% over corridor distances.  A single plane for a whole
+  route is not: Seattle -> Miami spans 22 degrees of latitude, and one
+  mean-latitude cosine misplaced stations by tens of miles.
+* Distance-along-route is the haversine length of the polyline, scaled so
+  its total matches OSRM's authoritative route distance.
+* Stations that lie behind the start or beyond the finish (their nearest
+  route point is an endpoint, more than ``ENDPOINT_TOLERANCE_MILES`` away)
+  are dropped rather than pinned to mile 0 / the last mile.
 """
 
 from __future__ import annotations
@@ -27,6 +32,8 @@ from dataclasses import dataclass
 from .stations import TruckStop
 
 MILES_PER_DEGREE_LAT = 69.0
+EARTH_RADIUS_MILES = 3958.8
+ENDPOINT_TOLERANCE_MILES = 1.0
 
 
 @dataclass(frozen=True)
@@ -36,8 +43,17 @@ class CorridorStation:
     detour_miles: float  # perpendicular distance from station to route
 
 
-def _project(lat: float, lng: float, cos_mean_lat: float) -> tuple[float, float]:
-    return (lng * MILES_PER_DEGREE_LAT * cos_mean_lat, lat * MILES_PER_DEGREE_LAT)
+def _project(lat: float, lng: float, cos_lat: float) -> tuple[float, float]:
+    return (lng * MILES_PER_DEGREE_LAT * cos_lat, lat * MILES_PER_DEGREE_LAT)
+
+
+def _haversine_miles(lng1: float, lat1: float, lng2: float, lat2: float) -> float:
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    a = (
+        math.sin((phi2 - phi1) / 2) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(math.radians(lng2 - lng1) / 2) ** 2
+    )
+    return 2 * EARTH_RADIUS_MILES * math.asin(math.sqrt(a))
 
 
 def stations_near_route(
@@ -51,14 +67,14 @@ def stations_near_route(
     if len(route_coordinates) < 2:
         return []
 
-    mean_lat = sum(lat for _, lat in route_coordinates) / len(route_coordinates)
-    cos_mean_lat = math.cos(math.radians(mean_lat))
-    points = [_project(lat, lng, cos_mean_lat) for lng, lat in route_coordinates]
+    max_abs_lat = max(abs(lat) for _, lat in route_coordinates)
+    cos_grid = max(math.cos(math.radians(max_abs_lat)), 0.2)
+    points = [_project(lat, lng, cos_grid) for lng, lat in route_coordinates]
 
     # Cumulative polyline length at each vertex.
     cumulative = [0.0]
-    for (x1, y1), (x2, y2) in zip(points, points[1:]):
-        cumulative.append(cumulative[-1] + math.hypot(x2 - x1, y2 - y1))
+    for (lng1, lat1), (lng2, lat2) in zip(route_coordinates, route_coordinates[1:]):
+        cumulative.append(cumulative[-1] + _haversine_miles(lng1, lat1, lng2, lat2))
     polyline_miles = cumulative[-1] or 1.0
     scale = route_distance_miles / polyline_miles
 
@@ -78,7 +94,7 @@ def stations_near_route(
     lngs = [lng for lng, _ in route_coordinates]
     lats = [lat for _, lat in route_coordinates]
     lat_pad = corridor_miles / MILES_PER_DEGREE_LAT
-    lng_pad = lat_pad / max(cos_mean_lat, 0.2)
+    lng_pad = lat_pad / cos_grid
     min_lat, max_lat = min(lats) - lat_pad, max(lats) + lat_pad
     min_lng, max_lng = min(lngs) - lng_pad, max(lngs) + lng_pad
 
@@ -86,10 +102,13 @@ def stations_near_route(
     for stop in stops:
         if not (min_lat <= stop.lat <= max_lat and min_lng <= stop.lng <= max_lng):
             continue
-        px, py = _project(stop.lat, stop.lng, cos_mean_lat)
+        px, py = _project(stop.lat, stop.lng, cos_grid)
         cx, cy = int(px // cell), int(py // cell)
+        # Plane centred on the station for the exact distance check.
+        x_scale = MILES_PER_DEGREE_LAT * math.cos(math.radians(stop.lat))
         best_distance = math.inf
         best_along = 0.0
+        best_i, best_t = 0, 0.0
         seen_segments: set[int] = set()
         for gx in (cx - 1, cx, cx + 1):
             for gy in (cy - 1, cy, cy + 1):
@@ -97,20 +116,25 @@ def stations_near_route(
                     if i in seen_segments:
                         continue
                     seen_segments.add(i)
-                    x1, y1 = points[i]
-                    x2, y2 = points[i + 1]
+                    (lng1, lat1), (lng2, lat2) = route_coordinates[i], route_coordinates[i + 1]
+                    x1, y1 = (lng1 - stop.lng) * x_scale, (lat1 - stop.lat) * MILES_PER_DEGREE_LAT
+                    x2, y2 = (lng2 - stop.lng) * x_scale, (lat2 - stop.lat) * MILES_PER_DEGREE_LAT
                     dx, dy = x2 - x1, y2 - y1
                     segment_length_sq = dx * dx + dy * dy
                     if segment_length_sq == 0:
                         t = 0.0
                     else:
-                        t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / segment_length_sq))
-                    nearest_x, nearest_y = x1 + t * dx, y1 + t * dy
-                    distance = math.hypot(px - nearest_x, py - nearest_y)
+                        t = max(0.0, min(1.0, -(x1 * dx + y1 * dy) / segment_length_sq))
+                    distance = math.hypot(x1 + t * dx, y1 + t * dy)
                     if distance < best_distance:
                         best_distance = distance
+                        best_i, best_t = i, t
                         segment_length = cumulative[i + 1] - cumulative[i]
                         best_along = (cumulative[i] + t * segment_length) * scale
+        behind_start = best_i == 0 and best_t == 0.0
+        past_finish = best_i == len(points) - 2 and best_t == 1.0
+        if (behind_start or past_finish) and best_distance > ENDPOINT_TOLERANCE_MILES:
+            continue
         if best_distance <= corridor_miles:
             results.append(
                 CorridorStation(

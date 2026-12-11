@@ -83,7 +83,7 @@
 
   <section class="stats" id="stats" hidden>
     <div class="stat total">
-      <div class="label">Total fuel cost</div>
+      <div class="label">Trip fuel cost</div>
       <div class="value" id="stat-cost">—</div>
       <div class="sub" id="stat-cost-sub"></div>
     </div>
@@ -138,6 +138,9 @@ L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
 let routeLayer = null;
 
 const $ = (id) => document.getElementById(id);
+// Place and station names come from user input / external data: escape them.
+const esc = (v) => String(v).replace(/[&<>"']/g, (c) =>
+  ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[c]);
 const money = (v) => "$" + v.toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2});
 
 function showError(message) {
@@ -187,25 +190,26 @@ function render(data) {
     html: '<div class="endpoint-pin" style="background:' + bg + '">' + label + "</div>",
     iconSize: [26, 26], iconAnchor: [13, 13]});
   L.marker([data.start.lat, data.start.lng], {icon: endpointIcon("S", "#0b6e4f")}).addTo(routeLayer)
-    .bindPopup("<b>Start:</b> " + data.start.display_name);
+    .bindPopup("<b>Start:</b> " + esc(data.start.display_name));
   L.marker([data.finish.lat, data.finish.lng], {icon: endpointIcon("F", "#16202b")}).addTo(routeLayer)
-    .bindPopup("<b>Finish:</b> " + data.finish.display_name);
+    .bindPopup("<b>Finish:</b> " + esc(data.finish.display_name));
 
   data.stops.forEach((stop) => {
     const icon = L.divIcon({className: "", html: '<div class="stop-pin">' + stop.stop_number + "</div>",
                             iconSize: [26, 26], iconAnchor: [13, 13]});
     L.marker([stop.lat, stop.lng], {icon}).addTo(routeLayer).bindPopup(
-      "<b>Stop " + stop.stop_number + ": " + stop.name + "</b><br>" +
-      stop.city + ", " + stop.state + " · mile " + stop.distance_from_start_miles + "<br>" +
+      "<b>Stop " + stop.stop_number + ": " + esc(stop.name) + "</b><br>" +
+      esc(stop.city) + ", " + esc(stop.state) + " · mile " + stop.distance_from_start_miles + "<br>" +
       stop.gallons_purchased + " gal @ " + money(stop.price_per_gallon) + " = <b>" + money(stop.cost_usd) + "</b>"
     );
   });
   map.fitBounds(line.getBounds(), {padding: [30, 30]});
 
   $("stats").hidden = false;
-  $("stat-cost").textContent = money(data.fuel.total_cost_usd);
-  $("stat-cost-sub").textContent = data.fuel.average_price_per_gallon
-    ? "avg " + money(data.fuel.average_price_per_gallon) + " / gal purchased" : "no fuel needed en route";
+  const trip = data.fuel.trip_fuel_cost_usd;
+  $("stat-cost").textContent = trip === null ? money(data.fuel.total_cost_usd) : money(trip);
+  $("stat-cost-sub").textContent = money(data.fuel.total_cost_usd) + " spent en route" +
+    (trip === null ? "" : " + starting-tank fuel used @ " + money(data.fuel.starting_fuel_price_per_gallon) + "/gal");
   $("stat-distance").textContent = data.route.distance_miles.toLocaleString() + " mi";
   $("stat-duration").textContent = "≈ " + data.route.duration_hours + " h driving";
   $("stat-stops").textContent = data.stops.length;
@@ -217,7 +221,7 @@ function render(data) {
   $("stops-body").innerHTML = data.stops.map((stop) =>
     "<tr>" +
     "<td>" + stop.stop_number + "</td>" +
-    "<td>" + stop.name + '<div class="where">' + stop.city + ", " + stop.state +
+    "<td>" + esc(stop.name) + '<div class="where">' + esc(stop.city) + ", " + esc(stop.state) +
       " · " + stop.detour_from_route_miles + " mi off route</div></td>" +
     "<td>" + stop.distance_from_start_miles + "</td>" +
     "<td>" + money(stop.price_per_gallon) + "</td>" +
